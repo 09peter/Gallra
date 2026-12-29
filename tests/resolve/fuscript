@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for Resolve's script runner. Each test links to this file from its own folder, where
+# the fake Resolve in lua.lua finds what to pretend and writes down what it was asked.
+FAKE_RESOLVE=$(dirname "$0")
+LUA_PATH="$(dirname "$(readlink -f "$0")")/?.lua"
+export FAKE_RESOLVE LUA_PATH
+exec luajit "$@"

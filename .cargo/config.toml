@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Links the C runtime into gallra.exe, so a fresh Windows needs no VCRUNTIME140.dll.
+rustflags = ["-C", "target-feature=+crt-static"]

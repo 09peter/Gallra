@@ -1,0 +1,167 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Vulkan driver and windowing libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit mesa-vulkan-drivers libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo build --release
+      - name: Check gallra.exe stands alone
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target/release/gallra.exe').Path
+
+          # a) Only Windows system DLLs, no VC or UCRT runtime that a fresh Windows may lack.
+          $vswhere = Join-Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer" 'vswhere.exe'
+          $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found through vswhere' }
+          $deps = & $dumpbin /nologo /dependents $exe 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed: $deps" }
+          Write-Output $deps
+          if ($deps -match 'VCRUNTIME|MSVCP|api-ms-win-crt|ucrtbase') {
+            throw 'gallra.exe needs a runtime DLL that a fresh Windows may lack'
+          }
+
+          # b) A GUI program, so no console window opens with it.
+          $headers = & $dumpbin /nologo /headers $exe 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin /headers failed: $headers" }
+          if ($headers -notmatch 'subsystem \(Windows GUI\)') { throw 'gallra.exe is not a Windows GUI program' }
+
+          # c) Alone in an empty folder, it must open a window titled Gallra.
+          $dir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          Copy-Item $exe (Join-Path $dir 'gallra.exe')
+          $p = Start-Process -FilePath (Join-Path $dir 'gallra.exe') -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            while ($true) {
+              $p.Refresh(); $exited = $p.HasExited; $title = $p.MainWindowTitle
+              if ($exited -or $title -ceq 'Gallra' -or (Get-Date) -ge $deadline) { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($exited) { throw "gallra.exe exited with code $($p.ExitCode) before it showed a window" }
+            if (-not $title) { throw 'gallra.exe showed no window within 30 s' }
+            Write-Output "MainWindowTitle: $title"
+            if ($title -cne 'Gallra') { throw "window title is '$title', not Gallra" }
+          } finally {
+            # Stops only this process, by its id.
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
+      # Private repository only: the JPEG XS patents rule out offering compiled apps to the public.
+      - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
+        with:
+          name: gallra-windows
+          path: target/release/gallra.exe
+
+  macos:
+    # Runs on pushes to main, manual dispatch, and pull requests labelled "mac" only.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo build --release
+      - name: Bundle Gallra.app
+        run: |
+          APP=Gallra.app
+          mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
+          cp target/release/gallra $APP/Contents/MacOS/
+          cp assets/Info.plist $APP/Contents/
+          cp assets/Gallra.icns $APP/Contents/Resources/
+          codesign -s - --force --deep $APP
+          ditto -c -k --keepParent $APP gallra-macos-arm64.zip
+      - name: Check Gallra.app opens
+        run: |
+          set -euo pipefail
+          CHECK="$RUNNER_TEMP/check"
+          rm -rf "$CHECK" && mkdir -p "$CHECK"
+          ditto -x -k gallra-macos-arm64.zip "$CHECK"
+          APP="$CHECK/Gallra.app"
+          BIN="$APP/Contents/MacOS/gallra"
+          codesign --verify --deep --strict "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+          # Only system libraries: a library from Homebrew or the build machine is missing on other Macs.
+          LIBS=$(otool -L "$BIN")
+          BAD=$(echo "$LIBS" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/)' || true)
+          if [ -n "$BAD" ]; then echo "$BAD"; echo "non-system libraries linked"; exit 1; fi
+          open "$APP"
+          sleep 10
+          PIDS=$(pgrep -f "$BIN" | paste -sd, - || true)
+          if [ -z "$PIDS" ]; then echo "Gallra is not running 10 s after open"; exit 1; fi
+          ps -o pid,stat,command -p "$PIDS"
+          kill ${PIDS//,/ }
+      # Private repository only: the JPEG XS patents rule out offering compiled apps to the public.
+      - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
+        with:
+          name: gallra-macos-arm64
+          path: gallra-macos-arm64.zip
+
+  # Publishes the apps when the version in Cargo.toml has no release yet. Private repository only,
+  # for the same reason as the uploads above.
+  release:
+    if: github.event.repository.private && github.event_name == 'push'
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$VERSION"
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released"
+          else
+            echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.tag
+        with:
+          path: apps
+          merge-multiple: true
+      - if: steps.version.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: gh release create "$TAG" apps/gallra.exe apps/gallra-macos-arm64.zip --target "$GITHUB_SHA" --title "Gallra ${TAG#v}" --generate-notes
