@@ -454,8 +454,8 @@ Gallra is built on these projects. Thank you to their authors.
 The interface uses Inter, built into the binary. The egui default fonts (Ubuntu Light, Hack, Noto Emoji and
 an emoji icon font) are built in too, and serve as fallbacks.
 
-The full list of the 364 packages in `Cargo.lock`, with their licences and the obligations for sharing a
-build, is in [THIRD_PARTY.md](THIRD_PARTY.md). Licence texts are in [licenses/](licenses/).
+The full list of the 217 packages in the Windows and Mac apps, with their licences and the obligations
+for sharing a build, is in [THIRD_PARTY.md](THIRD_PARTY.md). Licence texts are in [licenses/](licenses/).
 
 Gallra is Copyright (C) 2026 Peter G. It is free software under the
 [GNU General Public License](LICENSE), version 3 or (at your option) any later version, and comes with
